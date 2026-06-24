@@ -322,7 +322,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		}
 	}
 	noShift := s.requestDisablesShift(req.Shift)
-	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
+	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.ContextLength() <= 1 || len(text) < s.ContextLength()) {
 		return prompt, nil
 	}
 
@@ -332,11 +332,11 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if noShift {
-		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.ContextLength(), len(tokens))
 		return tokens, err
 	}
 
-	fullPromptLimit := s.options.NumCtx - 1
+	fullPromptLimit := s.ContextLength() - 1
 	if len(tokens) <= fullPromptLimit {
 		return prompt, nil
 	}
