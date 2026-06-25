@@ -336,8 +336,8 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return tokens, err
 	}
 
-	fullPromptLimit := s.ContextLength() - 1
-	if len(tokens) <= fullPromptLimit {
+	limit := s.ContextLength() - 1
+	if len(tokens) <= limit {
 		return prompt, nil
 	}
 
@@ -352,9 +352,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	if s.tokenizerAddsBOS() {
 		nKeep++
 	}
-	nKeep = min(nKeep, fullPromptLimit)
-
-	limit := contextShiftPromptLimit(s.options.NumCtx, nKeep)
+	limit = contextShiftPromptLimit(s.ContextLength(), nKeep)
 	discard := len(tokens) - limit
 	truncated := make([]int, 0, limit)
 	truncated = append(truncated, tokens[:nKeep]...)
