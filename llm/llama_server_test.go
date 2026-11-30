@@ -3418,6 +3418,107 @@ func TestFullGPUOffloadDoesNotTreatProbeOverflowAsFinal(t *testing.T) {
 	}
 }
 
+// TestMemoryParsingWriterProjectorDoesNotClobberTextModel reproduces the real
+// gemma4-vision load, where llama-server loads the text model and then a second
+// GGUF (the multimodal projector, arch gemma4-assistant) in the same process.
+// Both loads emit identically-keyed "load_tensors ... model buffer size" lines;
+// without a per-load generation the projector's buffers overwrite the (much
+// larger) text model's buffers, under-reporting the process memory.
+func TestMemoryParsingWriterProjectorDoesNotClobberTextModel(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner, textLoadGen: -1}
+
+	lines := []string{
+		// Text model (gemma4), fully offloaded.
+		"load_tensors: loading model tensors, this can take a while... (load_mode = none)\n",
+		"load_tensors: offloaded 49/49 layers to GPU\n",
+		"load_tensors:        CUDA0 model buffer size =  7024.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =   640.00 MiB\n",
+		"sched_reserve:      CUDA0 compute buffer size =   260.00 MiB\n",
+		// Projector (gemma4-assistant), a second GGUF in the same process.
+		"load_tensors: loading model tensors, this can take a while... (load_mode = none)\n",
+		"load_tensors: offloaded 5/5 layers to GPU\n",
+		"load_tensors:        CUDA0 model buffer size =   428.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =    48.00 MiB\n",
+		"sched_reserve:      CUDA0 compute buffer size =   146.00 MiB\n",
+	}
+	for _, line := range lines {
+		if _, err := w.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Both loads must be retained and summed:
+	//   model: 7024 (text) + 428 (projector)
+	//   KV:    640 (text) + 48  (projector)
+	//   compute: 260 (text) + 146 (projector)
+	wantGPU := uint64(7024+428+640+48+260+146) * 1024 * 1024
+	if runner.memGPU != wantGPU {
+		t.Fatalf("memGPU = %d, want %d (projector clobbered the text model)", runner.memGPU, wantGPU)
+	}
+
+	// The offload count is a property of the text model (49/49); the projector's
+	// 5/5 must not overwrite it.
+	if runner.gpuLayers != 49 || runner.totalLayers != 49 {
+		t.Fatalf("offload count = %d/%d, want 49/49 (projector overwrote text model)", runner.gpuLayers, runner.totalLayers)
+	}
+	if full, known := runner.FullGPUOffload(); !full || !known {
+		t.Fatalf("FullGPUOffload = (%v, %v), want (true, true)", full, known)
+	}
+
+	// Fully offloaded, so MemorySize collapses total to vram.
+	total, vram := runner.MemorySize()
+	if total != wantGPU || vram != wantGPU {
+		t.Fatalf("MemorySize = %d/%d, want %d/%d", total, vram, wantGPU, wantGPU)
+	}
+}
+
+// TestMemoryParsingWriterPartialOffloadTextWithFullyOffloadedProjector ensures a
+// fully-offloaded projector cannot mask a partially-offloaded text model in the
+// MemorySize total==vram collapse. If the collapse fired it would drop the text
+// model's CPU-resident weights from the reported total.
+func TestMemoryParsingWriterPartialOffloadTextWithFullyOffloadedProjector(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner, textLoadGen: -1}
+
+	lines := []string{
+		// Text model, partially offloaded (10/49); CPU-Mapped weights on the host.
+		"load_tensors: loading model tensors, this can take a while... (load_mode = none)\n",
+		"load_tensors: offloaded 10/49 layers to GPU\n",
+		"load_tensors:        CUDA0 model buffer size =  1500.00 MiB\n",
+		"load_tensors:   CPU_Mapped model buffer size =  4000.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =   200.00 MiB\n",
+		"sched_reserve:      CUDA0 compute buffer size =   100.00 MiB\n",
+		// Projector, fully offloaded. Must not change the offload count.
+		"load_tensors: loading model tensors, this can take a while... (load_mode = none)\n",
+		"load_tensors: offloaded 5/5 layers to GPU\n",
+		"load_tensors:        CUDA0 model buffer size =   200.00 MiB\n",
+	}
+	for _, line := range lines {
+		if _, err := w.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runner.gpuLayers != 10 || runner.totalLayers != 49 {
+		t.Fatalf("offload count = %d/%d, want 10/49 (projector overwrote text model)", runner.gpuLayers, runner.totalLayers)
+	}
+	if full, known := runner.FullGPUOffload(); full || !known {
+		t.Fatalf("FullGPUOffload = (%v, %v), want confirmed partial", full, known)
+	}
+
+	// Partial offload: total must include the CPU-Mapped text-model weights, so
+	// total > vram (no collapse). vram = CUDA0 model (1500+200) + KV(200) + compute(100).
+	total, vram := runner.MemorySize()
+	wantVRAM := uint64(1500+200+200+100) * 1024 * 1024
+	if vram != wantVRAM {
+		t.Fatalf("vram = %d, want %d", vram, wantVRAM)
+	}
+	if total <= vram {
+		t.Fatalf("total = %d, want > vram %d (collapse wrongly dropped host weights)", total, vram)
+	}
+}
+
 func TestMemoryParsingWriterMemorySizeFullOffload(t *testing.T) {
 	tests := []struct {
 		name             string

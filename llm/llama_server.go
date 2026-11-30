@@ -1083,7 +1083,7 @@ func NewLlamaServerRunner(
 	status := NewStatusWriter(os.Stderr)
 
 	// memWriter wraps the status writer and parses buffer size lines from llama-server logs
-	memWriter := &memoryParsingWriter{inner: status}
+	memWriter := &memoryParsingWriter{inner: status, textLoadGen: -1}
 
 	mediaMarker := newLlamaServerMediaMarker()
 	extraEnvs := ml.GetDevicesEnv(gpus)
@@ -3158,12 +3158,27 @@ type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
 	buffers map[memoryBufferKey]memoryBuffer
+	// modelLoads counts the "loading model tensors" boundaries seen so far.
+	// llama-server loads a second GGUF (the multimodal projector) in the same
+	// process, and both loads emit identically-keyed "load_tensors ... model
+	// buffer size" lines. Without a per-load generation the projector's buffers
+	// would overwrite the text model's. Bump the generation at each load
+	// boundary; fit probes within a single load share a generation and keep
+	// the last-wins behavior below.
+	modelLoads int
+	// textLoadGen is the load generation that reported the text model's layer
+	// offload count; -1 until the first "offloaded X/X" line is seen. Only
+	// offload counts from that generation update the runner, so a fully
+	// offloaded projector (a later generation) cannot mask a partially
+	// offloaded text model in the MemorySize total==vram collapse.
+	textLoadGen int
 }
 
 type memoryBufferKey struct {
 	component string
 	backend   string
 	kind      string
+	load      int
 }
 
 type memoryBuffer struct {
@@ -3184,6 +3199,12 @@ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+
+	// modelLoadBoundaryRegex marks the start of a GGUF tensor load. Each GGUF
+	// (text model, multimodal projector) emits exactly one such line, so the
+	// line count separates distinct loads from repeated fit/probe buffer lines
+	// within a single load.
+	modelLoadBoundaryRegex = regexp.MustCompile(`loading model tensors`)
 )
 
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
@@ -3228,13 +3249,25 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
 				}
 			}
+			// The layer-offload count is a property of the text model. A second
+			// GGUF (the multimodal projector) reports its own "offloaded X/X"
+			// line later in the same process; capturing it would overwrite the
+			// text model's count and, if the projector is fully offloaded while
+			// the text model is partially offloaded, wrongly trigger the
+			// total==vram collapse in MemorySize. Keep last-wins across the
+			// text model's own load (fit probes -> final), but only from that
+			// first generation, so a later projector load never overwrites it.
 			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
 				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
 				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
+				if loadedErr != nil || totalErr != nil {
+					continue
+				}
+				if w.textLoadGen < 0 || w.textLoadGen == w.modelLoads {
 					w.runner.gpuLayers = loaded
 					w.runner.totalLayers = total
 					w.runner.offloadReported = true
+					w.textLoadGen = w.modelLoads
 				}
 			}
 			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
@@ -3242,6 +3275,12 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 				if err == nil && overflowing > 0 {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
+			}
+			// Bump the load generation at each "loading model tensors" boundary
+			// so buffers from a second GGUF (multimodal projector) in the same
+			// process are tracked alongside, not on top of, the text model's.
+			if n := modelLoadBoundaryRegex.FindAll(b, -1); len(n) > 0 {
+				w.modelLoads += len(n)
 			}
 			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
 				backendName := string(match[2])
@@ -3253,6 +3292,7 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 						component: string(match[1]),
 						backend:   backendName,
 						kind:      string(match[3]),
+						load:      w.modelLoads,
 					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
 					w.updateRunnerMemoryLocked()
 				}
