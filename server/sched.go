@@ -55,6 +55,8 @@ type LlmRequest struct {
 	// numBatchAuto is true when NumBatch came from Ollama's default options
 	// rather than an explicit request or model option.
 	numBatchAuto bool
+	// batchFitRetry preserves the smaller automatic batch on the next load.
+	batchFitRetry bool
 
 	// useMMapAuto is true when UseMMap was derived by the scheduler rather than
 	// explicitly requested.
@@ -585,12 +587,31 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			predictedCtx := effectiveLlamaServerContext(req.opts, f, numParallel)
-			predicted := req.predictLlamaServerVRAM(f, predictedCtx, numParallel)
-			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, gpus, req.opts)
-			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, llm.LlamaServerFlashAttention(gpus), gpus)
-			predicted = req.predictLlamaServerVRAM(f, predictedCtx, numParallel)
-			batchForPlacement, batchMemory := llm.LlamaServerBatch(f, req.opts, completion)
 			uncertainty := llamaServerEstimateUncertainty(req, f)
+			predicted := req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
+			batchGpus := gpus
+			if completion && req.numBatchAuto && !req.batchFitRetry && !req.placementRetryAttempted &&
+				len(gpus) > 1 && automaticPlacementAllowsSingleGPU(req.opts) && f.KV().Uint("decision.block_count") == 0 {
+				// Size a single-device batch before using aggregate VRAM. A larger
+				// batch can otherwise make an already viable single-device load
+				// appear to require a split.
+				baseline := req.predictLlamaServerVRAM(f, predictedCtx, numParallel, llamaServerGenerationBatchDefault)
+				if gpu, ok := bestSingleGPUWithHeadroom(systemInfo, ml.ByLibrary(gpus), baseline+uncertainty); ok {
+					batchGpus = []ml.DeviceInfo{gpu}
+					predicted = baseline
+				}
+			}
+			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, batchGpus, req.opts)
+			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, llm.LlamaServerFlashAttention(batchGpus), batchGpus)
+			predicted = req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
+			batchForPlacement, batchMemory := llm.LlamaServerBatch(f, req.opts, completion)
+			if len(batchGpus) == 1 && len(gpus) > 1 && batchForPlacement > llamaServerGenerationBatchDefault {
+				if _, ok := bestSingleGPUWithHeadroom(systemInfo, [][]ml.DeviceInfo{batchGpus}, predicted+batchMemory+uncertainty); !ok {
+					req.opts.NumBatch = llamaServerGenerationBatchDefault
+					predicted = req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
+					batchForPlacement, batchMemory = llm.LlamaServerBatch(f, req.opts, completion)
+				}
+			}
 			predictedForPlacement := predicted + batchMemory + uncertainty
 			placementEstimate = predictedForPlacement
 			slog.Info("estimating llama-server placement", "model", req.model.ModelPath,
@@ -688,6 +709,31 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	// Aggregate headroom can allow a batch whose actual compute allocation
+	// overflows during native fitting. Retry the smaller batch before accepting
+	// that placement, with the same context and without evicting other models.
+	if len(loadGpus) > 1 && req.ctx.Err() == nil &&
+		req.numBatchAuto && !req.batchFitRetry && req.opts.NumBatch > llamaServerGenerationBatchDefault &&
+		req.opts.MainGPU == nil && req.opts.NumGPU < 0 &&
+		req.opts.LlamaCppSplitMode == "" && req.opts.LlamaCppTensorSplit == "" && !envconfig.SchedSpread() {
+		overflow := false
+		if fit, ok := llama.(interface{ FitReportedLayerOverflow() bool }); ok && err == nil {
+			overflow = fit.FitReportedLayerOverflow()
+		}
+		if overflow || llm.IsOutOfMemory(err) {
+			slog.Info("native fit overflow or out of memory; retrying with smaller automatic batch",
+				"model", req.model.ModelPath, "context", req.opts.NumCtx,
+				"old_num_batch", req.opts.NumBatch, "new_num_batch", llamaServerGenerationBatchDefault)
+			llama.Close()
+			s.loadedMu.Lock()
+			s.activeLoading = nil
+			s.loadedMu.Unlock()
+			req.opts.NumBatch = llamaServerGenerationBatchDefault
+			req.batchFitRetry = true
+			req.retryWithoutEviction = true
+			return true
+		}
+	}
 	autoSingle := !req.placementRetryAttempted && len(loadGpus) == 1 && hasCompatibleGPUGroup(gpus, loadGpus[0]) && req.opts.MainGPU == nil && req.opts.LlamaCppSplitMode == "" && req.opts.LlamaCppTensorSplit == "" && req.opts.NumGPU < 0 && !envconfig.SchedSpread()
 	if autoSingle && err == nil {
 		if status, ok := llama.(interface{ FullGPUOffload() (bool, bool) }); ok {
@@ -897,7 +943,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
 
 	req.opts.NumCtx = newNumCtx
 	predictedCtx := effectiveLlamaServerContext(req.opts, f, numParallel)
-	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel)
+	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
 	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
 	newNumBatch = req.opts.NumBatch
@@ -919,8 +965,7 @@ func effectiveLlamaServerContext(opts api.Options, f *gguf.Model, numParallel in
 	return effectiveModelContext(opts.NumCtx, f) * max(numParallel, 1)
 }
 
-func (req *LlmRequest) predictLlamaServerVRAM(f *gguf.Model, ctx, parallel int) uint64 {
-	batch := req.opts.NumBatch
+func (req *LlmRequest) predictLlamaServerVRAM(f *gguf.Model, ctx, parallel, batch int) uint64 {
 	draftTokens := 0
 	if req.model.DraftPath != "" || f.KV().Uint("nextn_predict_layers") > 0 {
 		draftTokens = req.opts.DraftNumPredict
@@ -966,7 +1011,7 @@ const (
 )
 
 func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
-	if !completion || !req.numBatchAuto {
+	if !completion || !req.numBatchAuto || req.batchFitRetry {
 		return
 	}
 
@@ -1187,6 +1232,10 @@ func explicitMultiGPUSplit(opts api.Options) bool {
 	return opts.LlamaCppSplitMode == "layer" || opts.LlamaCppSplitMode == "row" || (opts.MainGPU == nil && opts.LlamaCppSplitMode == "" && opts.LlamaCppTensorSplit != "")
 }
 
+func automaticPlacementAllowsSingleGPU(opts api.Options) bool {
+	return opts.MainGPU == nil && opts.NumGPU < 0 && opts.LlamaCppSplitMode == "" && opts.LlamaCppTensorSplit == "" && !envconfig.SchedSpread()
+}
+
 func hasCompatibleGPUGroup(gpus []ml.DeviceInfo, selected ml.DeviceInfo) bool {
 	for _, group := range ml.ByLibrary(gpus) {
 		if len(group) > 1 && group[0].Library == selected.Library {
@@ -1263,7 +1312,7 @@ func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, 
 		return selected, launchOpts
 	}
 
-	if !envconfig.SchedSpread() && predictedVRAM > 0 && opts.NumGPU < 0 && opts.LlamaCppSplitMode == "" {
+	if predictedVRAM > 0 && automaticPlacementAllowsSingleGPU(opts) {
 		gpu, ok := bestSingleGPUWithHeadroom(systemInfo, groups, predictedVRAM)
 		if ok {
 			available := availableMemoryForGPU(systemInfo, gpu)
@@ -1377,7 +1426,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 
 func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
 	predictedCtx := effectiveLlamaServerContext(req.opts, f, numParallel)
-	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel)
+	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 
 	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
@@ -1441,7 +1490,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts 
 	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
 	predictedCtx := effectiveLlamaServerContext(req.opts, f, numParallel)
-	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel)
+	predictedVRAM := req.predictLlamaServerVRAM(f, predictedCtx, numParallel, req.opts.NumBatch)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	placementGpus := gpusForPlacement(gpus, launchOpts)
 

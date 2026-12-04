@@ -3250,6 +3250,52 @@ func TestMemoryParsingWriter(t *testing.T) {
 	}
 }
 
+func TestMemoryParsingWriterCountsBothHybridKVCaches(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner, textLoadGen: -1}
+
+	// Output can contain several lines per write or split a line across writes.
+	chunks := []string{
+		"load_tensors: loading model tensors\n" +
+			"load_tensors: offloaded 49/49 layers to GPU\n" +
+			"load_tensors: CUDA0 model buffer size = 16000 MiB\n" +
+			"llama_kv_cache_iswa: creating non-",
+		"SWA KV cache, size = 131072 cells\n" +
+			"llama_kv_cache: CUDA0 KV buffer size = 4096 MiB\n" +
+			"llama_kv_cache: CUDA1 KV buffer size = 2048 MiB\n" +
+			"llama_kv_cache_iswa: creating     SWA KV cache, size = 1536 cells\n" +
+			"llama_kv_cache: CUDA0 KV buffer size = 240 MiB\n" +
+			"llama_kv_cache: CUDA1 KV buffer size = 120 MiB\n" +
+			"load_tensors: loading model tensors\n" +
+			"load_tensors: offloaded 4/4 layers to GPU\n" +
+			"load_tensors: CUDA0 model buffer size = 700 MiB\n" +
+			"llama_kv_cache_iswa: creating non-SWA KV cache, size = 131072 cells\n" +
+			"llama_kv_cache: CUDA0 KV buffer size = 512 MiB\n" +
+			"llama_kv_cache_iswa: creating     SWA KV cache, size = 1792 cells\n" +
+			"llama_kv_cache: CUDA0 KV buffer size = 14 MiB\n",
+	}
+	for _, chunk := range chunks {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wantCUDA0 := uint64(16000+4096+240+700+512+14) * 1024 * 1024
+	wantCUDA1 := uint64(2048+120) * 1024 * 1024
+	if got := runner.vramByDevice["CUDA0"]; got != wantCUDA0 {
+		t.Errorf("CUDA0 = %d bytes, want %d", got, wantCUDA0)
+	}
+	if got := runner.vramByDevice["CUDA1"]; got != wantCUDA1 {
+		t.Errorf("CUDA1 = %d bytes, want %d", got, wantCUDA1)
+	}
+	if _, got := runner.MemorySize(); got != wantCUDA0+wantCUDA1 {
+		t.Errorf("VRAM = %d bytes, want %d", got, wantCUDA0+wantCUDA1)
+	}
+	if runner.gpuLayers != 49 || runner.totalLayers != 49 {
+		t.Errorf("offloaded layers = %d/%d, want 49/49", runner.gpuLayers, runner.totalLayers)
+	}
+}
+
 func TestMemoryParsingWriterRecordsOutputActivityWithoutNewline(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
@@ -3799,6 +3845,42 @@ func TestPredictServerVRAMHybridFullAttentionInterval(t *testing.T) {
 	wantHybrid := hybrid.FileSize() + kvTerm(8)
 	if got := PredictServerVRAM(hybridPath, hybrid, numCtx); got != wantHybrid {
 		t.Fatalf("hybrid prediction = %d, want %d", got, wantHybrid)
+	}
+}
+
+func TestPredictServerVRAMInklingLoopCache(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
+	heads := make([]int32, 24)
+	window := make([]bool, len(heads))
+	for i := range heads {
+		heads[i] = 8
+		window[i] = i%6 != 5
+	}
+	path, model := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":                           "inkling2_loop",
+		"inkling2_loop.block_count":                      uint32(24),
+		"inkling2_loop.embedding_length":                 uint32(2304),
+		"inkling2_loop.attention.head_count":             uint32(24),
+		"inkling2_loop.attention.head_count_kv":          heads,
+		"inkling2_loop.attention.key_length":             uint32(128),
+		"inkling2_loop.attention.value_length":           uint32(128),
+		"inkling2_loop.attention.sliding_window":         uint32(1024),
+		"inkling2_loop.attention.sliding_window_pattern": window,
+		"inkling2_loop.shortconv.l_cache":                uint32(4),
+		"inkling2_loop.loop.start":                       uint32(6),
+		"inkling2_loop.loop.end":                         uint32(18),
+		"inkling2_loop.loop.count":                       uint32(3),
+	}, nil)
+	const (
+		bytesPerTokenLayer = 4096
+		slidingCache       = 40 * 1536 * bytesPerTokenLayer
+		convolutionState   = 48 * 5 * 4 * (2*8*128 + 2*2304) * 3
+	)
+	for _, ctx := range []int{131072, 393216, 1048576} {
+		want := model.FileSize() + uint64(8*ctx*bytesPerTokenLayer+slidingCache+convolutionState)
+		if got := PredictServerVRAMForOptions(path, model, ctx, 1, 512, 4); got != want {
+			t.Errorf("context %d: prediction = %d, want %d", ctx, got, want)
+		}
 	}
 }
 

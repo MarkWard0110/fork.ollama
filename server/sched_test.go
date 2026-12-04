@@ -2401,6 +2401,79 @@ type mockOffloadLlm struct {
 
 func (s *mockOffloadLlm) FullGPUOffload() (bool, bool) { return s.full, s.known }
 
+type mockFitOverflowLlm struct {
+	*mockLlm
+	overflow bool
+}
+
+func (s *mockFitOverflowLlm) FitReportedLayerOverflow() bool { return s.overflow }
+
+func TestAutomaticBatchFallbackOnNativeFitOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		auto     bool
+		overflow bool
+		retry    bool
+		single   bool
+		loadErr  error
+	}{
+		{name: "automatic batch overflows", auto: true, overflow: true, retry: true},
+		{name: "automatic batch fits", auto: true},
+		{name: "explicit batch overflows", overflow: true},
+		{name: "smaller automatic batch fits one GPU at startup", auto: true, single: true},
+		{name: "explicit batch retains group despite available single GPU", single: true},
+		{name: "automatic batch allocation fails", auto: true, retry: true, loadErr: errors.New("cudaMalloc failed: out of memory")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_SCHED_SPREAD", "0")
+			t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+			t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+			s := InitScheduler(t.Context())
+			const modelContext = 393216
+			scenario := newScenarioRequestWithContext(t, t.Context(), "batch-fit", 0, nil, nil, modelContext)
+			defer scenario.ctxDone()
+			scenario.req.opts.NumCtx = modelContext
+			scenario.req.opts.NumBatch = llamaServerGenerationBatchLarge
+			scenario.req.numBatchAuto = tc.auto
+			free := uint64(13 * format.GibiByte / 2)
+			if tc.single {
+				free = 8 * format.GibiByte
+			}
+			gpus := []ml.DeviceInfo{
+				{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, FreeMemory: free},
+				{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, FreeMemory: free},
+			}
+			var batches []int
+			var deviceCounts []int
+			first := &mockFitOverflowLlm{mockLlm: &mockLlm{modelPath: scenario.req.model.ModelPath, loadErr: tc.loadErr}, overflow: tc.overflow}
+			s.newServerFn = func(_ ml.SystemInfo, devices []ml.DeviceInfo, path string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				require.Equal(t, modelContext, opts.NumCtx)
+				batches = append(batches, opts.NumBatch)
+				deviceCounts = append(deviceCounts, len(devices))
+				if len(batches) == 1 {
+					return first, nil
+				}
+				return &mockLlm{modelPath: path}, nil
+			}
+
+			require.Equal(t, tc.retry, s.load(scenario.req, ml.SystemInfo{}, gpus, false))
+			require.Equal(t, tc.retry, first.closeCalled.Load())
+			if tc.retry {
+				require.True(t, scenario.req.retryWithoutEviction)
+				require.False(t, s.load(scenario.req, ml.SystemInfo{}, gpus, false))
+				require.Equal(t, []int{2048, 512}, batches)
+				require.Equal(t, []int{2, 2}, deviceCounts)
+			} else if tc.auto && tc.single {
+				require.Equal(t, []int{512}, batches)
+				require.Equal(t, []int{1}, deviceCounts)
+			} else {
+				require.Equal(t, []int{2048}, batches)
+				require.Equal(t, []int{2}, deviceCounts)
+			}
+		})
+	}
+}
+
 func TestAutomaticSingleGPUFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

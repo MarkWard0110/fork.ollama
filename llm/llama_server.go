@@ -1298,8 +1298,16 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
 	s.gpuLayers = 0
+	s.totalLayers = 0
 	s.offloadReported = false
 	s.gpuLayerOverflow = 0
+	if s.output != nil {
+		clear(s.output.buffers)
+		s.output.pendingLine = nil
+		s.output.modelLoads = 0
+		s.output.textLoadGen = -1
+		s.output.kvCache = ""
+	}
 	for k := range s.vramByDevice {
 		delete(s.vramByDevice, k)
 	}
@@ -1327,6 +1335,14 @@ func (s *llamaServerRunner) FullGPUOffload() (full, known bool) {
 		return false, false
 	}
 	return true, true
+}
+
+// FitReportedLayerOverflow reports the native fitter's plan. The final
+// allocation can differ, so callers should use this only as a retry hint.
+func (s *llamaServerRunner) FitReportedLayerOverflow() bool {
+	s.memoryMu.RLock()
+	defer s.memoryMu.RUnlock()
+	return s.gpuLayerOverflow > 0
 }
 
 func (s *llamaServerRunner) hasParsedVRAM() bool {
@@ -3039,7 +3055,17 @@ func PredictServerVRAMForOptions(modelPath string, f *gguf.Model, numCtx, numPar
 		}
 	}
 	kvHeads := kv.Uint("attention.head_count_kv", kv.HeadCountMax())
-	headCounts := kv.KeyValue("attention.head_count_kv").Uints()
+	headCount := kv.KeyValue("attention.head_count_kv")
+	headCounts := headCount.Uints()
+	if len(headCounts) == 0 {
+		for _, count := range headCount.Ints() {
+			if count < 0 {
+				headCounts = nil
+				break
+			}
+			headCounts = append(headCounts, uint64(count))
+		}
+	}
 	feedForward := kv.KeyValue("feed_forward_length").Uints()
 	headDim := uint64(0)
 	if f.KV().HeadCountMax() > 0 {
@@ -3077,7 +3103,15 @@ func PredictServerVRAMForOptions(modelPath string, f *gguf.Model, numCtx, numPar
 	if strings.EqualFold(envconfig.KvCacheType(), "f32") {
 		cacheBytes = 4
 	}
-	var kvCache, recurrentLayers uint64
+	var loopStart, loopEnd uint64
+	loopPasses := uint64(1)
+	if kv.Architecture() == "inkling2_loop" {
+		start, end, passes := kv.Uint("loop.start"), kv.Uint("loop.end"), kv.Uint("loop.count")
+		if start > 0 && start < end && end <= layers && passes > 1 {
+			loopStart, loopEnd, loopPasses = start, end, passes
+		}
+	}
+	var kvCache, recurrentLayers, maxKVWidth uint64
 	for i := uint64(0); i < layers; i++ {
 		heads := kvHeads
 		if len(headCounts) > int(i) {
@@ -3107,7 +3141,13 @@ func PredictServerVRAMForOptions(modelPath string, f *gguf.Model, numCtx, numPar
 		if isWindow {
 			ctx = windowCtx
 		}
-		kvCache += heads * (k + v) * ctx * cacheBytes
+		// Looped layers share weights, but each pass owns its KV and convolution state.
+		copies := uint64(1)
+		if i >= loopStart && i < loopEnd {
+			copies = loopPasses
+		}
+		kvCache += copies * heads * (k + v) * ctx * cacheBytes
+		maxKVWidth = max(maxKVWidth, heads*k)
 	}
 	var recurrent uint64
 	if kv.Architecture() == "qwen35" || kv.Architecture() == "qwen35moe" || kv.Architecture() == "nemotron_h_moe" {
@@ -3119,6 +3159,11 @@ func PredictServerVRAMForOptions(modelPath string, f *gguf.Model, numCtx, numPar
 	} else if kv.Architecture() == "lfm3" {
 		if n := kv.Uint("shortconv.l_cache"); n > 0 {
 			recurrent = recurrentLayers * parallel * 4 * kv.EmbeddingLength() * (n - 1)
+		}
+	} else if kv.Architecture() == "inkling2" || kv.Architecture() == "inkling2_loop" {
+		if n := kv.Uint("shortconv.l_cache"); n > 0 {
+			slots := layers + (loopEnd-loopStart)*(loopPasses-1)
+			recurrent = slots * parallel * 4 * (2*maxKVWidth + 2*kv.EmbeddingLength()) * (n - 1)
 		}
 	}
 	if len(draftTokens) > 0 && draftTokens[0] > 0 {
@@ -3155,9 +3200,11 @@ func PredictServerVRAMForOptions(modelPath string, f *gguf.Model, numCtx, numPar
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
 //	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
-	inner   io.Writer
-	runner  *llamaServerRunner
-	buffers map[memoryBufferKey]memoryBuffer
+	inner       io.Writer
+	runner      *llamaServerRunner
+	buffers     map[memoryBufferKey]memoryBuffer
+	pendingLine []byte
+	kvCache     string // full-attention or sliding-window cache within the current model
 	// modelLoads counts the "loading model tensors" boundaries seen so far.
 	// llama-server loads a second GGUF (the multimodal projector) in the same
 	// process, and both loads emit identically-keyed "load_tensors ... model
@@ -3179,6 +3226,7 @@ type memoryBufferKey struct {
 	backend   string
 	kind      string
 	load      int
+	kvCache   string
 }
 
 type memoryBuffer struct {
@@ -3199,6 +3247,7 @@ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+	hybridKVCacheRegex        = regexp.MustCompile(`llama_kv_cache_iswa:\s+creating\s+(non-SWA|SWA) KV cache`)
 
 	// modelLoadBoundaryRegex marks the start of a GGUF tensor load. Each GGUF
 	// (text model, multimodal projector) emits exactly one such line, so the
@@ -3239,67 +3288,77 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			w.runner.noteLoadActivity(time.Now())
 		}
 
-		func() {
-			w.runner.memoryMu.Lock()
-			defer w.runner.memoryMu.Unlock()
-
-			if match := deviceFreeRegex.FindSubmatch(b); match != nil {
-				devName := string(match[1])
-				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
-				}
+		w.runner.memoryMu.Lock()
+		buffer := append(w.pendingLine, b...)
+		pending := buffer
+		for {
+			line, rest, ok := bytes.Cut(pending, []byte{'\n'})
+			if !ok {
+				break
 			}
-			// The layer-offload count is a property of the text model. A second
-			// GGUF (the multimodal projector) reports its own "offloaded X/X"
-			// line later in the same process; capturing it would overwrite the
-			// text model's count and, if the projector is fully offloaded while
-			// the text model is partially offloaded, wrongly trigger the
-			// total==vram collapse in MemorySize. Keep last-wins across the
-			// text model's own load (fit probes -> final), but only from that
-			// first generation, so a later projector load never overwrites it.
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr != nil || totalErr != nil {
-					continue
-				}
-				if w.textLoadGen < 0 || w.textLoadGen == w.modelLoads {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-					w.runner.offloadReported = true
-					w.textLoadGen = w.modelLoads
-				}
-			}
-			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-				if err == nil && overflowing > 0 {
-					w.runner.gpuLayerOverflow += int(overflowing)
-				}
-			}
-			// Bump the load generation at each "loading model tensors" boundary
-			// so buffers from a second GGUF (multimodal projector) in the same
-			// process are tracked alongside, not on top of, the text model's.
-			if n := modelLoadBoundaryRegex.FindAll(b, -1); len(n) > 0 {
-				w.modelLoads += len(n)
-			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-						load:      w.modelLoads,
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
-				}
-			}
-		}()
+			w.parseLineLocked(line)
+			pending = rest
+		}
+		w.pendingLine = append(buffer[:0], pending...)
+		w.runner.memoryMu.Unlock()
 	}
 	return w.inner.Write(b)
+}
+
+func (w *memoryParsingWriter) parseLineLocked(line []byte) {
+	if modelLoadBoundaryRegex.Match(line) {
+		w.modelLoads++
+		w.kvCache = ""
+	}
+	if bytes.Contains(line, []byte("llama_context: constructing llama_context")) {
+		w.kvCache = ""
+	}
+	if match := hybridKVCacheRegex.FindSubmatch(line); match != nil {
+		w.kvCache = string(match[1])
+	}
+	if match := deviceFreeRegex.FindSubmatch(line); match != nil {
+		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+			w.runner.systemFreeAtLoad[string(match[1])] = mib * 1024 * 1024
+		}
+	}
+	// Only the first model's offload count describes the text model.
+	if match := offloadedLayersRegex.FindSubmatch(line); match != nil && (w.textLoadGen < 0 || w.textLoadGen == w.modelLoads) {
+		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+		total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+		if loadedErr == nil && totalErr == nil {
+			w.runner.gpuLayers = loaded
+			w.runner.totalLayers = total
+			w.runner.offloadReported = true
+			w.textLoadGen = w.modelLoads
+		}
+	}
+	if match := fitOverflowingLayersRegex.FindSubmatch(line); match != nil {
+		if overflowing, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
+			w.runner.gpuLayerOverflow += int(overflowing)
+		}
+	}
+	match := bufferSizeRegex.FindSubmatch(line)
+	if match == nil {
+		return
+	}
+	mib, err := strconv.ParseFloat(string(match[4]), 64)
+	if err != nil {
+		return
+	}
+	key := memoryBufferKey{
+		component: string(match[1]),
+		backend:   string(match[2]),
+		kind:      string(match[3]),
+		load:      w.modelLoads,
+	}
+	if key.kind == "KV" && key.component == "llama_kv_cache" {
+		key.kvCache = w.kvCache
+	}
+	if w.buffers == nil {
+		w.buffers = make(map[memoryBufferKey]memoryBuffer)
+	}
+	w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+	w.updateRunnerMemoryLocked()
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
